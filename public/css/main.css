@@ -1466,6 +1466,8 @@ body.suppress-card-hover .maincontent1 > li.list-text.bg-hidden:hover .card-cont
 @media screen and (min-width: 1200px) {
   .maincontent1 {
     grid-template-columns: repeat(3, minmax(0, 1fr));
+    column-gap: 1.5rem;
+    --list-item-row-gap: 18px;
   }
 
   .maincontent1.single-item > li:not(.error):not(.no-text) {
