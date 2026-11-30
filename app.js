@@ -38,7 +38,8 @@ import startBox from "./src/helpers/startBox.js";
 import connectToDb from "./src/config/dbConnect.js";
 
 connectToDb()
-  .then(() => {
+  .then(async () => {
+    await Text.init();
     //start server with startbox
     app.listen(process.env.PORT, () => {
       console.log(startBox);
@@ -1023,7 +1024,10 @@ app.get("/data-updates", (req, res) => {
 app.get("/", (req, res) => {
   let darkmode = false;
   req.cookies.darkmode === "true" ? (darkmode = true) : (darkmode = false);
-  res.render("index", { darkmode: darkmode });
+  res.render("index", {
+    darkmode: darkmode,
+    userId: req.session?.user?.userId || "",
+  });
 });
 
 app.get("/gettext", async (req, res, next) => {
@@ -1032,6 +1036,7 @@ app.get("/gettext", async (req, res, next) => {
   }
   let userid = req.session.user.userId;
   try {
+  //  await new Promise(r => setTimeout(r, 2000));
     let text;
     if (req.query.value == `!`) {
       text = await Text.find({ user: userid }).sort({
@@ -1057,6 +1062,7 @@ app.get("/gettext", async (req, res, next) => {
         restored: Boolean(item.restoredFrom),
         pin: item.pin,
         hidden: item.hidden,
+        clientMutationId: item.clientMutationId,
       }; // create a copy of the item to modify its properties
 
       const createdAt = dayjs(item.created);
@@ -1094,8 +1100,17 @@ app.post("/addtext", async (req, res, next) => {
   if (!userid) {
     return res.status(400).json({ msg: "Bad request" });
   }
+  const clientMutationId = req.body?.clientMutationId;
+  if (
+    clientMutationId !== undefined &&
+    (typeof clientMutationId !== "string" ||
+      clientMutationId.length === 0 ||
+      clientMutationId.length > 128)
+  ) {
+    return res.status(400).json({ msg: "Invalid client mutation ID" });
+  }
   try {
-    if (!req.body.text) {
+    if (!req.body?.text) {
       return res.status(400).json({ msg: "Please enter text" });
     } else if (req.body.text.includes("+n")) {
       let isValid = req.body.text
@@ -1243,6 +1258,34 @@ app.post("/addtext", async (req, res, next) => {
         });
 
       text = await Text.insertMany(textItems);
+    } else if (clientMutationId) {
+      text = await Text.findOne({ user: userid, clientMutationId });
+      if (text && text.text !== req.body.text) {
+        return res.status(409).json({ msg: "Client mutation ID conflict" });
+      }
+      if (!text) {
+        text = new Text({
+          text: req.body.text,
+          created: req.body.created,
+          pinnedAt: req.body.pinnedAt,
+          important: req.body.important,
+          pin: req.body.pin,
+          hidden: req.body.hidden,
+          user: userid,
+          clientMutationId,
+        });
+        try {
+          await text.save();
+        } catch (error) {
+          if (error.code !== 11000) {
+            throw error;
+          }
+          text = await Text.findOne({ user: userid, clientMutationId });
+          if (!text || text.text !== req.body.text) {
+            throw error;
+          }
+        }
+      }
     } else {
       text = new Text({
         text: req.body.text,
@@ -1257,16 +1300,24 @@ app.post("/addtext", async (req, res, next) => {
     }
 
     const savedTexts = Array.isArray(text) ? text : [text];
-    await backupText.insertMany(
-      savedTexts.map((item) => ({
-        text: item.text,
-        created: item.created,
-        important: item.important,
-        pin: item.pin,
-        hidden: item.hidden,
-        user: userid,
-        sourceTextId: item._id,
-      }))
+    await Promise.all(
+      savedTexts.map((item) =>
+        backupText.updateOne(
+          { user: userid, sourceTextId: item._id },
+          {
+            $setOnInsert: {
+              text: item.text,
+              created: item.created,
+              important: item.important,
+              pin: item.pin,
+              hidden: item.hidden,
+              user: userid,
+              sourceTextId: item._id,
+            },
+          },
+          { upsert: true }
+        )
+      )
     );
     await User.findByIdAndUpdate(userid, {
       $addToSet: { texts: { $each: savedTexts.map((item) => item._id) } },

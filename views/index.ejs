@@ -12,7 +12,7 @@
       rel="stylesheet"
     />
 
-    <link rel="stylesheet" href="/css/main.css?v=19" />
+    <link rel="stylesheet" href="/css/main.css?v=41" />
     <link rel="apple-touch-icon" sizes="180x180" href="/images/favicons/apple-touch-icon.png" />
     <link rel="icon" type="image/png" sizes="32x32" href="/images/favicons/favicon-32x32.png" />
     <link rel="icon" type="image/png" sizes="16x16" href="/images/favicons/favicon-16x16.png" />
@@ -27,7 +27,7 @@
     <meta name="description" content="Share text - fast and easy" />
   
   </head>
-  <body data-theme="dark">
+  <body data-theme="dark" data-user-id="<%= userId %>">
 
     <div
       class="heading d-flex justify-content-between align-items-center brand-header"
@@ -129,29 +129,97 @@
         </div>
       </div>
 
-      <button
-        id="popup-btn"
-        class="btn btn-secondary d-flex align-items-center justify-content-center"
-        type="button"
-        aria-label="Open menu"
-        aria-haspopup="true"
-        aria-expanded="false"
-        aria-controls="account-menu"
-      >
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          width="20"
-          height="20"
-          fill="none"
-          stroke="currentColor"
-          stroke-width="2.5"
-          stroke-linecap="round"
-          aria-hidden="true"
-          viewBox="0 0 16 16"
+      <div class="header-menu-controls">
+        <button
+          id="sync-status"
+          class="sync-status"
+          type="button"
+          data-state="synced"
+          aria-live="polite"
+          aria-label="All changes synced. Click to refresh cards."
+          title="All changes synced. Click to refresh cards."
         >
-          <path d="m3 6 5 5 5-5" />
-        </svg>
-      </button>
+          <span class="sync-status-icon-wrap" aria-hidden="true">
+            <svg
+              class="sync-status-icon sync-status-pending"
+              xmlns="http://www.w3.org/2000/svg"
+              viewBox="-4 -4 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M3 8a5 5 0 0 1 8.54-3.54L13 6" />
+              <path d="M13 2v4H9" />
+              <path d="M13 8a5 5 0 0 1-8.54 3.54L3 10" />
+              <path d="M3 14v-4h4" />
+            </svg>
+            <svg
+              class="sync-status-icon sync-status-synced"
+              xmlns="http://www.w3.org/2000/svg"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="m5 8 2 2 4-4" />
+            </svg>
+            <svg
+              class="sync-status-icon sync-status-error"
+              xmlns="http://www.w3.org/2000/svg"
+              viewBox="0 0 16 16"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M8 4.5v4" />
+              <path d="M8 11.25h.01" />
+            </svg>
+            <svg
+              class="sync-status-icon sync-status-refresh"
+              xmlns="http://www.w3.org/2000/svg"
+              viewBox="-4 -4 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="1.5"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9" />
+              <path d="M13.5 2.5v3.7H9.8" />
+            </svg>
+          </span>
+          <span class="sync-status-label">Synced</span>
+        </button>
+        <button
+          id="popup-btn"
+          class="btn btn-secondary d-flex align-items-center justify-content-center"
+          type="button"
+          aria-label="Open menu"
+          aria-haspopup="true"
+          aria-expanded="false"
+          aria-controls="account-menu"
+        >
+          <svg
+            xmlns="http://www.w3.org/2000/svg"
+            width="20"
+            height="20"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2.5"
+            stroke-linecap="round"
+            aria-hidden="true"
+            viewBox="0 0 16 16"
+          >
+            <path d="m3 6 5 5 5-5" />
+          </svg>
+        </button>
+      </div>
     </div>
 
     <div
@@ -492,7 +560,7 @@
       </div>
     </div>
 <div class="placeholder "></div>
-    <script src="/js/main.js?v=11"></script>
+    <script src="/js/main.js?v=34"></script>
     <script src="/js/sub.js"></script>
     <script
       src="/bootstrap/bootstrap.bundle.min.js"

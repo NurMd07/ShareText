@@ -3,6 +3,538 @@ let loader = document.querySelector(".lds-facebook");
 let fill = document.querySelector(".fill");
 let empty = document.querySelector(".empty");
 let listScrollHideTimeout;
+const pendingMutationStorageKey = document.body.dataset.userId
+  ? `sharetext:pending:v1:${document.body.dataset.userId}`
+  : null;
+const pendingSyncStatus = document.createElement("div");
+pendingSyncStatus.className = "pending-sync-status";
+pendingSyncStatus.setAttribute("role", "status");
+pendingSyncStatus.setAttribute("aria-live", "polite");
+pendingSyncStatus.hidden = true;
+list.parentElement.insertBefore(pendingSyncStatus, list);
+const syncStatusIndicator = document.querySelector("#sync-status");
+const syncStatusLabel = syncStatusIndicator.querySelector(".sync-status-label");
+
+const hiddenNotesNotice = document.createElement("div");
+hiddenNotesNotice.className = "hidden-notes-notice";
+hiddenNotesNotice.setAttribute("role", "status");
+hiddenNotesNotice.setAttribute("aria-live", "polite");
+hiddenNotesNotice.hidden = true;
+const hiddenNotesMessage = document.createElement("span");
+hiddenNotesMessage.textContent = "Hidden notes are shown until the next refresh.";
+const dismissHiddenNotesNotice = document.createElement("button");
+dismissHiddenNotesNotice.type = "button";
+dismissHiddenNotesNotice.className = "hidden-notes-notice-dismiss";
+dismissHiddenNotesNotice.setAttribute("aria-label", "Dismiss hidden notes notice");
+dismissHiddenNotesNotice.textContent = "×";
+dismissHiddenNotesNotice.addEventListener("click", () => {
+  hiddenNotesNotice.hidden = true;
+});
+hiddenNotesNotice.append(hiddenNotesMessage, dismissHiddenNotesNotice);
+list.parentElement.insertBefore(hiddenNotesNotice, list);
+
+const mutationLoader = document.createElement("li");
+mutationLoader.className = "mutation-loader-row";
+mutationLoader.setAttribute("role", "status");
+mutationLoader.setAttribute("aria-label", "Syncing text changes");
+const mutationLoaderIndicator = document.createElement("div");
+mutationLoaderIndicator.className = "mutation-loader-indicator";
+for (let index = 0; index < 3; index += 1) {
+  mutationLoaderIndicator.appendChild(document.createElement("div"));
+}
+mutationLoader.appendChild(mutationLoaderIndicator);
+
+let pendingSyncRunning = false;
+let pendingRetryTimer = null;
+let pendingRetryDelay = 1000;
+let pendingQueueReadFailed = false;
+let activeSyncRequests = 0;
+let syncRequestFailed = false;
+let getTextRequestGeneration = 0;
+
+function setPendingSyncStatus(message) {
+  pendingSyncStatus.textContent = message;
+  pendingSyncStatus.hidden = !message;
+  if (message) {
+    setSyncStatus("error");
+  }
+}
+
+function setSyncStatus(state) {
+  const statusMessages = {
+    pending: "Changes are waiting to sync",
+    synced: "All changes synced",
+    error: "Sync needs attention",
+  };
+  const message = statusMessages[state];
+  syncStatusIndicator.dataset.state = state;
+  syncStatusIndicator.setAttribute(
+    "aria-label",
+    `${message}. Click to refresh cards.`
+  );
+  syncStatusIndicator.title = `${message}. Click to refresh cards.`;
+  syncStatusLabel.textContent =
+    state === "pending" ? "Pending" : state === "error" ? "Retry" : "Synced";
+}
+
+function beginSyncRequest() {
+  activeSyncRequests += 1;
+  syncRequestFailed = false;
+  setSyncStatus("pending");
+}
+
+function finishSyncRequest(succeeded) {
+  activeSyncRequests -= 1;
+  if (!succeeded) {
+    syncRequestFailed = true;
+  }
+  updatePendingStatus(readPendingMutations());
+}
+
+function setLoaderForPendingMutations(mutations = readPendingMutations()) {
+  const hasPendingNonAddMutation = mutations?.some(
+    (mutation) => mutation.type !== "add" || mutation.deleteAfterAdd
+  );
+  if (!hasPendingNonAddMutation) {
+    mutationLoader.remove();
+    scheduleListLayout();
+    return;
+  }
+
+  if (!mutationLoader.isConnected) {
+    const firstPendingAdd = mutations.find(
+      (mutation) => mutation.type === "add" && mutation.deleteAfterAdd
+    );
+    const pendingAddCard = firstPendingAdd
+      ? Array.from(list.children).find(
+          (item) => item.dataset.clientMutationId === firstPendingAdd.id
+        )
+      : null;
+    if (pendingAddCard) {
+      list.insertBefore(mutationLoader, pendingAddCard.nextSibling);
+    } else if (list.firstElementChild) {
+      list.insertBefore(mutationLoader, list.firstElementChild);
+    } else {
+      list.appendChild(mutationLoader);
+    }
+    scheduleListLayout();
+  }
+}
+
+function updatePendingStatus(mutations) {
+  if (!mutations) {
+    setSyncStatus("error");
+    setLoaderForPendingMutations(mutations);
+    return;
+  }
+  setPendingSyncStatus("");
+  setSyncStatus(
+    mutations.length || activeSyncRequests
+      ? "pending"
+      : syncRequestFailed
+        ? "error"
+        : "synced"
+  );
+  setLoaderForPendingMutations(mutations);
+}
+
+function syncCardMenuOpenState() {
+  const openMenus = list.querySelectorAll(".dropdown-menu.show");
+  list.querySelectorAll("li.card-menu-open").forEach((card) => {
+    card.classList.remove("card-menu-open");
+  });
+  openMenus.forEach((menu) => {
+    menu.closest("li.list-text")?.classList.add("card-menu-open");
+  });
+  document.body.classList.toggle("card-menu-open", openMenus.length > 0);
+}
+
+function readPendingMutations() {
+  if (!pendingMutationStorageKey) {
+    return [];
+  }
+
+  try {
+    const stored = localStorage.getItem(pendingMutationStorageKey);
+    if (stored === null) {
+      pendingQueueReadFailed = false;
+      return [];
+    }
+
+    const mutations = JSON.parse(stored);
+    if (
+      !Array.isArray(mutations) ||
+      mutations.some(
+        (mutation) =>
+          !mutation ||
+          (mutation.type === "add" &&
+            (typeof mutation.id !== "string" ||
+              typeof mutation.text !== "string")) ||
+          (mutation.type === "delete" && typeof mutation.id !== "string") ||
+          (mutation.type === "deleteAllVisible" &&
+            typeof mutation.id !== "string") ||
+          !["add", "delete", "deleteAllVisible"].includes(mutation.type)
+      )
+    ) {
+      throw new Error("Stored pending text changes are invalid");
+    }
+
+    pendingQueueReadFailed = false;
+    return mutations;
+  } catch (error) {
+    if (!pendingQueueReadFailed) {
+      console.error("Unable to read pending text changes", error);
+    }
+    pendingQueueReadFailed = true;
+    setSyncStatus("error");
+    setPendingSyncStatus(
+      "Some saved changes could not be read from this device. Keep this page open and try again."
+    );
+    return null;
+  }
+}
+
+function writePendingMutations(mutations) {
+  if (!pendingMutationStorageKey) {
+    throw new Error("No signed-in user is available for pending text changes");
+  }
+  localStorage.setItem(pendingMutationStorageKey, JSON.stringify(mutations));
+  pendingQueueReadFailed = false;
+}
+
+function createMutationId() {
+  return window.crypto?.randomUUID
+    ? window.crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
+function createOptimisticEmptyState() {
+  if (list.querySelector("li.list-text")) {
+    return;
+  }
+
+  list.querySelector("li.no-text")?.remove();
+  list.classList.add("empty-state");
+  const item = document.createElement("li");
+  item.className = "no-text";
+  item.innerHTML = `
+    <span class="empty-state-icon" aria-hidden="true">
+      <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M6.5 3.5h7l4 4v13h-11z"/>
+        <path d="M13.5 3.5v4h4M8.5 12h7m-7 3h7"/>
+      </svg>
+    </span>
+    <span class="empty-state-copy">
+      <strong>No text to display</strong>
+      <span>Add a text above to get started.</span>
+    </span>
+  `;
+  list.appendChild(item);
+  Empty();
+}
+
+function findCardByMutationId(mutationId) {
+  return Array.from(list.querySelectorAll("li.list-text")).find(
+    (card) => card.dataset.clientMutationId === mutationId
+  );
+}
+
+function renderPendingAdd(mutation) {
+  if (findCardByMutationId(mutation.id)) {
+    return;
+  }
+
+  list.querySelector("li.no-text")?.remove();
+  list.classList.remove("empty-state");
+
+  const item = document.createElement("li");
+  item.textContent = mutation.text;
+  item.dataset.id = `pending:${mutation.id}`;
+  item.dataset.clientMutationId = mutation.id;
+  item.dataset.pending = "true";
+  item.dataset.important = "false";
+  item.dataset.restored = "false";
+  item.dataset.date = "Just now";
+  item.dataset.pin = "false";
+  item.dataset.hidden = "false";
+  item.classList.add("bg-success", "text-white", "card-enter");
+  list.insertBefore(item, list.firstChild);
+  Fill();
+}
+
+function renderPendingAdds(mutations = readPendingMutations()) {
+  if (!mutations) {
+    return;
+  }
+
+  const deleteAllMutationIndex = mutations.reduce(
+    (lastIndex, mutation, index) =>
+      mutation.type === "deleteAllVisible" ? index : lastIndex,
+    -1
+  );
+  const deletedBeforeAllMutation = new Set(
+    deleteAllMutationIndex === -1
+      ? []
+      : mutations
+          .slice(0, deleteAllMutationIndex)
+          .filter((mutation) => mutation.type === "add")
+          .map((mutation) => mutation.id)
+  );
+  mutations
+    .filter(
+      (mutation) =>
+        mutation.type === "add" &&
+        !mutation.deleteAfterAdd &&
+        !deletedBeforeAllMutation.has(mutation.id)
+    )
+    .forEach(renderPendingAdd);
+}
+
+function schedulePendingRetry(delay) {
+  window.clearTimeout(pendingRetryTimer);
+  pendingRetryTimer = window.setTimeout(() => {
+    pendingRetryTimer = null;
+    syncPendingMutations();
+  }, delay);
+}
+
+async function syncPendingMutations() {
+  if (
+    pendingSyncRunning ||
+    !pendingMutationStorageKey ||
+    pendingQueueReadFailed
+  ) {
+    return;
+  }
+
+  let mutations = readPendingMutations();
+  if (!mutations) {
+    return;
+  }
+  if (mutations.length === 0) {
+    updatePendingStatus(mutations);
+    return;
+  }
+  if (!navigator.onLine) {
+    updatePendingStatus(mutations);
+    return;
+  }
+
+  pendingSyncRunning = true;
+  let shouldRetry = false;
+  let hasCommittedMutation = false;
+  try {
+    while (true) {
+      mutations = readPendingMutations();
+      if (!mutations) {
+        shouldRetry = false;
+        break;
+      }
+      if (mutations.length === 0) {
+        pendingRetryDelay = 1000;
+        updatePendingStatus(mutations);
+        break;
+      }
+
+      const mutation = mutations[0];
+      if (mutation.type === "add") {
+        const response = await fetch("addtext", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            text: mutation.text,
+            clientMutationId: mutation.id,
+          }),
+        });
+        const savedText = await response.json();
+        if (!response.ok || savedText.msg || !savedText._id) {
+          throw new Error(savedText.msg || "Unable to save pending text");
+        }
+        hasCommittedMutation = true;
+
+        const latestMutations = readPendingMutations();
+        if (!latestMutations) {
+          shouldRetry = false;
+          break;
+        }
+        const mutationIndex = latestMutations.findIndex(
+          (item) => item.type === "add" && item.id === mutation.id
+        );
+        const card = findCardByMutationId(mutation.id);
+        if (mutationIndex !== -1) {
+          if (latestMutations[mutationIndex].deleteAfterAdd) {
+            latestMutations[mutationIndex] = {
+              type: "delete",
+              id: String(savedText._id),
+            };
+            card?.remove();
+            syncCardMenuOpenState();
+          } else {
+            latestMutations.splice(mutationIndex, 1);
+            if (card) {
+              card.dataset.id = String(savedText._id);
+              card.dataset.pending = "false";
+            }
+          }
+          writePendingMutations(latestMutations);
+        } else if (card) {
+          card.dataset.id = String(savedText._id);
+          card.dataset.pending = "false";
+        }
+        updatePendingStatus(latestMutations);
+        if (latestMutations.length === 0) {
+          createOptimisticEmptyState();
+        }
+      } else if (mutation.type === "delete") {
+        const response = await fetch("deleteone", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: mutation.id }),
+        });
+        const result = await response.json();
+        if (!response.ok || (result && result.msg)) {
+          throw new Error((result && result.msg) || "Unable to delete text");
+        }
+        hasCommittedMutation = true;
+
+        const latestMutations = readPendingMutations();
+        if (!latestMutations) {
+          shouldRetry = false;
+          break;
+        }
+        const mutationIndex = latestMutations.findIndex(
+          (item) =>
+            item.type === "delete" &&
+            item.id === mutation.id
+        );
+        if (mutationIndex !== -1) {
+          latestMutations.splice(mutationIndex, 1);
+          writePendingMutations(latestMutations);
+        }
+        updatePendingStatus(latestMutations);
+        if (latestMutations.length === 0) {
+          createOptimisticEmptyState();
+        }
+      } else {
+        const response = await fetch("deletetext");
+        const result = await response.json();
+        if (!response.ok || (result && result.msg)) {
+          throw new Error((result && result.msg) || "Unable to delete texts");
+        }
+        hasCommittedMutation = true;
+
+        const latestMutations = readPendingMutations();
+        if (!latestMutations) {
+          shouldRetry = false;
+          break;
+        }
+        const mutationIndex = latestMutations.findIndex(
+          (item) =>
+            item.type === "deleteAllVisible" &&
+            item.id === mutation.id
+        );
+        if (mutationIndex !== -1) {
+          latestMutations.splice(mutationIndex, 1);
+          writePendingMutations(latestMutations);
+        }
+        updatePendingStatus(latestMutations);
+      }
+    }
+  } catch (error) {
+    console.warn("Pending text changes will be retried", error);
+    updatePendingStatus(readPendingMutations());
+    shouldRetry = true;
+  } finally {
+    pendingSyncRunning = false;
+    if (shouldRetry) {
+      schedulePendingRetry(pendingRetryDelay);
+      pendingRetryDelay = Math.min(pendingRetryDelay * 2, 30000);
+    } else if (hasCommittedMutation) {
+      setLoaderForPendingMutations();
+    }
+  }
+}
+
+function queueOptimisticAdds(values) {
+  const mutations = readPendingMutations();
+  if (!mutations) {
+    throw new Error("Unable to load pending text changes");
+  }
+
+  const addedMutations = values.map((text) => ({
+    type: "add",
+    id: createMutationId(),
+    text,
+  }));
+  mutations.push(...addedMutations);
+  writePendingMutations(mutations);
+  addedMutations.forEach(renderPendingAdd);
+  updatePendingStatus(mutations);
+}
+
+function queueOptimisticDelete(card) {
+  queueOptimisticDeletes([card]);
+}
+
+function queueOptimisticDeletes(cards) {
+  const mutations = readPendingMutations();
+  if (!mutations) {
+    throw new Error("Unable to load pending text changes");
+  }
+
+  cards.forEach((card) => {
+    const mutationId = card.dataset.clientMutationId;
+    const pendingAdd = mutations.find(
+      (mutation) => mutation.type === "add" && mutation.id === mutationId
+    );
+    if (pendingAdd) {
+      pendingAdd.deleteAfterAdd = true;
+    } else {
+      const id = card.dataset.id;
+      if (!id || id.startsWith("pending:")) {
+        throw new Error("Unable to identify text for deletion");
+      }
+      if (
+        !mutations.some(
+          (mutation) => mutation.type === "delete" && mutation.id === id
+        )
+      ) {
+        mutations.push({ type: "delete", id });
+      }
+    }
+  });
+
+  writePendingMutations(mutations);
+  cards.forEach((card) => {
+    const dropdownToggle = card.querySelector('[data-bs-toggle="dropdown"]');
+    const dropdown = dropdownToggle
+      ? window.bootstrap?.Dropdown?.getInstance(dropdownToggle)
+      : null;
+    dropdown?.hide();
+  });
+  if (!mutationLoader.isConnected && cards[0]?.parentElement === list) {
+    list.insertBefore(mutationLoader, cards[0]);
+  }
+  cards.forEach((card) => {
+    card.classList.remove("card-menu-open");
+    card.remove();
+  });
+  syncCardMenuOpenState();
+  createOptimisticEmptyState();
+  updatePendingStatus(mutations);
+  syncPendingMutations();
+}
+
+function queueOptimisticDeleteAllVisible() {
+  const mutations = readPendingMutations();
+  if (!mutations) {
+    throw new Error("Unable to load pending text changes");
+  }
+  mutations.push({ type: "deleteAllVisible", id: createMutationId() });
+  writePendingMutations(mutations);
+  updatePendingStatus(mutations);
+  syncPendingMutations();
+}
 
 list.addEventListener(
   "scroll",
@@ -153,14 +685,26 @@ async function getText(
   newlyAddedTextIds = [],
   scrollTop = list.scrollTop
 ) {
+  const requestGeneration = ++getTextRequestGeneration;
   isShowingHiddenTexts = secret === "!";
+  hiddenNotesNotice.hidden = true;
   if (interval) {
     clearTimeout(interval);
   }
+  const startingMutations = readPendingMutations();
+  if (startingMutations) {
+    updatePendingStatus(startingMutations);
+    if (secret !== "!") {
+      renderPendingAdds(startingMutations);
+    }
+  }
   const newlyAddedTextIdSet = new Set(newlyAddedTextIds.map(String));
-  fetch(`gettext?value=${secret}`)
+  return fetch(`gettext?value=${secret}`)
     .then((res) => res.json())
     .then((data) => {
+      if (requestGeneration !== getTextRequestGeneration) {
+        return;
+      }
       loader.style.display = "none";
       if (data.msg) {
         list.classList.remove("empty-state");
@@ -189,9 +733,89 @@ async function getText(
         // list.appendChild(li);
         return;
       }
+
+      hiddenNotesNotice.hidden = secret !== "!";
+      const pendingMutations = readPendingMutations() || [];
+      const pendingDeleteIds = new Set(
+        pendingMutations
+          .filter((mutation) => mutation.type === "delete")
+          .map((mutation) => mutation.id)
+      );
+      const deleteAllMutationIndex = pendingMutations.reduce(
+        (lastIndex, mutation, index) =>
+          mutation.type === "deleteAllVisible" ? index : lastIndex,
+        -1
+      );
+      const pendingDeleteAllMutationIds = new Set(
+        deleteAllMutationIndex === -1
+          ? []
+          : pendingMutations
+              .slice(0, deleteAllMutationIndex)
+              .filter((mutation) => mutation.type === "add")
+              .map((mutation) => mutation.id)
+      );
+      const pendingDeleteMutationIds = new Set(
+        pendingMutations
+          .filter(
+            (mutation) =>
+              mutation.type === "add" && mutation.deleteAfterAdd
+          )
+          .map((mutation) => mutation.id)
+      );
+      pendingDeleteAllMutationIds.forEach((id) =>
+        pendingDeleteMutationIds.add(id)
+      );
+      const hasPendingDeleteAll = deleteAllMutationIndex !== -1;
+      const pendingAddsById = new Map(
+        pendingMutations
+          .filter((mutation) => mutation.type === "add")
+          .map((mutation) => [mutation.id, mutation])
+      );
+      const displayTexts = data
+        .filter(
+          (item) =>
+            (!hasPendingDeleteAll || item.hidden === true) &&
+            !pendingDeleteIds.has(String(item._id)) &&
+            !pendingDeleteMutationIds.has(item.clientMutationId)
+        )
+        .map((item) => ({
+          ...item,
+          pending: pendingAddsById.has(item.clientMutationId),
+        }));
+
+      if (secret !== "!") {
+        pendingMutations
+          .filter(
+            (mutation) =>
+              mutation.type === "add" &&
+              !mutation.deleteAfterAdd &&
+              !pendingDeleteMutationIds.has(mutation.id)
+          )
+          .forEach((mutation) => {
+            if (
+              !displayTexts.some(
+                (item) => item.clientMutationId === mutation.id
+              )
+            ) {
+              displayTexts.unshift({
+                _id: `pending:${mutation.id}`,
+                clientMutationId: mutation.id,
+                text: mutation.text,
+                created: "Just now",
+                important: false,
+                restored: false,
+                pin: false,
+                hidden: false,
+                pending: true,
+              });
+            }
+          });
+      }
+
       list.innerHTML = " ";
+      syncCardMenuOpenState();
       list.classList.remove("empty-state");
-      if (data.length === 0) {
+      if (displayTexts.length === 0) {
         let li = document.createElement("li");
         list.classList.add("empty-state");
         li.innerHTML = `
@@ -213,12 +837,14 @@ async function getText(
         return;
       }
 
-      data.forEach((text) => {
+      displayTexts.forEach((text) => {
         let li = document.createElement("li");
 
         li.textContent = text.text;
 
-        li.dataset.id = text._id;
+        li.dataset.id = String(text._id);
+        li.dataset.clientMutationId = text.clientMutationId || "";
+        li.dataset.pending = String(Boolean(text.pending));
         li.dataset.important = text.important;
         li.dataset.restored = String(Boolean(text.restored));
         li.dataset.date = text.created;
@@ -260,6 +886,9 @@ async function getText(
       restoreListScrollPosition(scrollTop);
     })
     .catch((err) => {
+      if (requestGeneration !== getTextRequestGeneration) {
+        return;
+      }
       let li = document.createElement("li");
       li.style.cursor = "pointer";
       li.innerHTML = `Something went wrong!<span class="ps-1 text-decoration-underline" style="font-size:0.9em;align-self:center">Reload<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" class="ms-1 bi bi-arrow-counterclockwise" viewBox="0 0 16 16">
@@ -268,46 +897,72 @@ async function getText(
 </svg></span>`;
       li.classList.add("error");
       list.innerHTML = "";
+      syncCardMenuOpenState();
       list.classList.remove("empty-state");
       list.insertBefore(li, list.childNodes[0]);
       // list.appendChild(li);
+    })
+    .finally(() => {
+      setLoaderForPendingMutations();
     });
 
   // interval = setInterval(getText, 1000 * 60 * 1);
 }
 
-function deleteOne(id) {
-  loader.style.display = "inline-block";
-  fetch("deleteone", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({ id: id }),
-  })
-    .then((res) => res.json())
-    .then((data) => {
-      if (data.msg == "Server error") {
-        throw new Error();
-      }
-      let removed = document.querySelector(`li[data-id='${id}']`);
-      removed.remove();
-      loader.style.display = "none";
-      getText();
+syncStatusIndicator.addEventListener("click", () => {
+  if (syncStatusIndicator.dataset.refreshing === "true") {
+    return;
+  }
+
+  syncStatusIndicator.dataset.refreshing = "true";
+  let refreshPromise;
+  try {
+    refreshPromise = getText();
+  } catch (error) {
+    delete syncStatusIndicator.dataset.refreshing;
+    console.error("Unable to refresh text cards", error);
+    return;
+  }
+
+  refreshPromise
+    .finally(() => {
+      delete syncStatusIndicator.dataset.refreshing;
+      syncStatusIndicator.dataset.refreshComplete = "true";
     })
-    .catch((err) => {
-      let li = document.createElement("li");
-      li.style.cursor = "pointer";
-      li.innerHTML = `Something went wrong!<span class="ps-1 text-decoration-underline" style="font-size:0.9em;align-self:center">Reload<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" class="ms-1 bi bi-arrow-counterclockwise" viewBox="0 0 16 16">
-      <path fill-rule="evenodd" d="M8 3a5 5 0 1 1-4.546 2.914.5.5 0 0 0-.908-.417A6 6 0 1 0 8 2v1z"/>
-      <path d="M8 4.466V.534a.25.25 0 0 0-.41-.192L5.23 2.308a.25.25 0 0 0 0 .384l2.36 1.966A.25.25 0 0 0 8 4.466z"/>
-      </svg></span>`;
-      li.classList.add("error");
-      list.appendChild(li);
-      let firstChild = list.firstChild;
-      list.insertBefore(li, firstChild);
-      loader.style.display = "none";
+    .catch((error) => {
+      console.error("Unable to refresh text cards", error);
     });
+});
+
+syncStatusIndicator.addEventListener("pointerenter", () => {
+  delete syncStatusIndicator.dataset.refreshComplete;
+});
+syncStatusIndicator.addEventListener("pointerleave", () => {
+  delete syncStatusIndicator.dataset.refreshComplete;
+});
+syncStatusIndicator.addEventListener("focus", () => {
+  delete syncStatusIndicator.dataset.refreshComplete;
+});
+syncStatusIndicator.addEventListener("blur", () => {
+  delete syncStatusIndicator.dataset.refreshComplete;
+});
+
+function deleteOne(id) {
+  const card = Array.from(list.querySelectorAll("li.list-text")).find(
+    (item) => item.dataset.id === String(id)
+  );
+  if (!card) {
+    return;
+  }
+
+  try {
+    queueOptimisticDelete(card);
+  } catch (error) {
+    console.error("Unable to save pending text deletion", error);
+    setPendingSyncStatus(
+      "The text was not deleted because its change could not be saved on this device."
+    );
+  }
 }
 
 let listLayoutFrame = null;
@@ -322,9 +977,11 @@ function scheduleListLayout() {
     const items = Array.from(list.children).filter(
       (item) => item.nodeName === "LI"
     );
-    const textItems = items.filter(
-      (item) => !item.classList.contains("error") && !item.classList.contains("no-text")
-    );
+    const isFullWidthItem = (item) =>
+      item.classList.contains("error") ||
+      item.classList.contains("no-text") ||
+      item.classList.contains("mutation-loader-row");
+    const textItems = items.filter((item) => !isFullWidthItem(item));
 
     list.classList.toggle("single-item", textItems.length === 1);
     list.classList.toggle("two-items", textItems.length === 2);
@@ -339,10 +996,7 @@ function scheduleListLayout() {
 
     items.forEach((item) => {
       item.style.gridRow = "auto";
-      item.style.gridColumn =
-        item.classList.contains("error") || item.classList.contains("no-text")
-          ? "1 / -1"
-          : "auto";
+      item.style.gridColumn = isFullWidthItem(item) ? "1 / -1" : "auto";
       item.style.alignSelf = "start";
       item.style.height = "";
     });
@@ -365,7 +1019,7 @@ function scheduleListLayout() {
     items.forEach((item, index) => {
       const rowSpan = rowSpans[index];
 
-      if (item.classList.contains("error") || item.classList.contains("no-text")) {
+      if (isFullWidthItem(item)) {
         const rowStart = Math.max(...nextRows);
         const rowEnd = rowStart + rowSpan;
         item.style.gridRow = `${rowStart} / span ${rowSpan}`;
@@ -446,9 +1100,93 @@ function moveEditedCardToFront(card, previousPositions) {
   });
 }
 
+function updateCardVisualState(card) {
+  const isPinned = card.dataset.pin === "true";
+  const isImportant = card.dataset.important === "true";
+  const isHidden = card.dataset.hidden === "true";
+  const dateIsRecent =
+    card.dataset.date === "Just now" || card.dataset.date === "1m ago";
+
+  card.classList.remove(
+    "bg-warning",
+    "bg-danger",
+    "bg-primary",
+    "hover",
+    "hover1"
+  );
+  if (isPinned && isImportant) {
+    card.classList.add("bg-danger", "text-white", "hover1");
+  } else if (isPinned) {
+    card.classList.add("bg-warning", "text-white");
+  } else if (isImportant) {
+    card.classList.add("bg-primary", "text-white", "hover");
+  }
+  if (
+    isPinned ||
+    isImportant ||
+    isHidden ||
+    dateIsRecent ||
+    card.dataset.restored === "true" ||
+    card.classList.contains("bg-toodark")
+  ) {
+    card.classList.add("text-white");
+  } else {
+    card.classList.remove("text-white");
+  }
+
+  const pinIcon = card.querySelector(".pinicon");
+  pinIcon.style.display = isPinned ? "block" : "none";
+  const dateElement = card.querySelector(".date1");
+  dateElement.classList.toggle(
+    "text-muted",
+    !isPinned && !isImportant && !dateIsRecent
+  );
+}
+
+function updateCardPinState(card, isPinned) {
+  card.dataset.pin = String(isPinned);
+  updateCardVisualState(card);
+  const pinAction = card.querySelector(".pintop");
+  pinAction.innerHTML = pinAction.innerHTML.replace(
+    isPinned ? "Pin to Top" : "UnPin",
+    isPinned ? "UnPin" : "Pin to Top"
+  );
+}
+
+function updateCardImportantState(card, isImportant) {
+  card.dataset.important = String(isImportant);
+  updateCardVisualState(card);
+  card.querySelector(".pinstar").style.visibility = isImportant
+    ? "visible"
+    : "hidden";
+
+  const importantAction = card.querySelector(".important");
+  importantAction.innerHTML = importantAction.innerHTML.replace(
+    isImportant ? "Mark Important" : "Mark UnImportant",
+    isImportant ? "Mark UnImportant" : "Mark Important"
+  );
+
+  const cardContent = card.querySelector(".card-content");
+  if (
+    typeof cardContent.animate === "function" &&
+    !window.matchMedia("(prefers-reduced-motion: reduce)").matches
+  ) {
+    cardContent.animate(
+      [
+        { transform: "scale(1)", filter: "brightness(1)" },
+        { transform: "scale(0.985)", filter: "brightness(1.12)", offset: 0.45 },
+        { transform: "scale(1)", filter: "brightness(1)" },
+      ],
+      { duration: 360, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)" }
+    );
+  }
+}
+
 function updateEditedCard(card, text) {
   const previousPositions = captureListCardPositions();
-  card.querySelector(".card-text").textContent = text.trim();
+  const cardText = card.querySelector(".card-text");
+  cardText.textContent = text.trim();
+  linkifyCardText(cardText);
   card.dataset.restored = "false";
   const restoredTag = card.querySelector(".restored-tag");
   if (restoredTag) {
@@ -498,7 +1236,9 @@ const listContentObserver = new MutationObserver((mutations) => {
       [...mutation.addedNodes, ...mutation.removedNodes].some(
         (node) => node instanceof Element && node.matches(".input-group")
       );
-    if (isEditorMutation) {
+    const isDropdownMutation =
+      target && target.closest(".dropdown-menu");
+    if (isEditorMutation || isDropdownMutation) {
       return false;
     }
 
@@ -554,8 +1294,66 @@ async function copyTextToClipboard(text) {
   }
 }
 
+function linkifyCardText(cardText) {
+  const urlPattern = /https:\/\/[^\s<]+/gi;
+  const textNodes = [];
+  const walker = document.createTreeWalker(cardText, NodeFilter.SHOW_TEXT);
+
+  while (walker.nextNode()) {
+    textNodes.push(walker.currentNode);
+  }
+
+  textNodes.forEach((textNode) => {
+    const text = textNode.nodeValue;
+    const matches = [...text.matchAll(urlPattern)];
+    if (!matches.length) {
+      return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    let offset = 0;
+
+    matches.forEach((match) => {
+      const start = match.index;
+      const rawUrl = match[0];
+      const url = rawUrl.replace(/[.,;!()[\]{}'" ]+$/g, "");
+      const trailingText = rawUrl.slice(url.length);
+
+      if (start > offset) {
+        fragment.append(text.slice(offset, start));
+      }
+
+      const link = document.createElement("span");
+      link.className = "card-link";
+      link.setAttribute("role", "link");
+      link.setAttribute("tabindex", "0");
+      link.setAttribute("title", "Click or hold to copy link");
+      link.textContent = url;
+      link.dataset.copyUrl = url;
+      fragment.appendChild(link);
+
+      if (trailingText) {
+        fragment.append(trailingText);
+      }
+      offset = start + rawUrl.length;
+    });
+
+    if (offset < text.length) {
+      fragment.append(text.slice(offset));
+    }
+    textNode.replaceWith(fragment);
+  });
+}
+
 function nodeInserted(node) {
   const newNode = node;
+
+  if (
+    newNode.nodeName === "LI" &&
+    newNode.classList.contains("mutation-loader-row")
+  ) {
+    return;
+  }
 
   if (
     newNode.nodeName === "LI" &&
@@ -625,6 +1423,7 @@ function nodeInserted(node) {
      const wordCount = textParts.filter((part) => !/^\s+$/.test(part)).length;
      const wordsPerPiece = Math.max(1, Math.ceil(wordCount / 24));
      const textFragment = document.createDocumentFragment();
+     const initialEntryDelay = 120;
      let pieceIndex = 0;
      let pieceWordCount = 0;
      let pieceText = "";
@@ -637,7 +1436,10 @@ function nodeInserted(node) {
        const piece = document.createElement("span");
        piece.className = "card-text-piece";
        piece.textContent = pieceText;
-       piece.style.setProperty("--piece-delay", `${pieceIndex * 30}ms`);
+       piece.style.setProperty(
+         "--piece-delay",
+         `${initialEntryDelay + pieceIndex * 30}ms`
+       );
        textFragment.appendChild(piece);
        pieceIndex += 1;
        pieceWordCount = 0;
@@ -668,6 +1470,7 @@ function nodeInserted(node) {
      appendTextPiece();
      cardText.replaceChildren(textFragment);
    }
+   linkifyCardText(cardText);
    cardText.setAttribute("role", "button");
    cardText.setAttribute("tabindex", "0");
    cardText.setAttribute("title", "Click to copy text");
@@ -716,7 +1519,7 @@ function nodeInserted(node) {
       </ul>
       </div><span class="copy-feedback" role="status" aria-live="polite"></span>
 
-      </span><svg style="position:absolute;right:-0.5em;top:-0.5em;display:none" xmlns="http://www.w3.org/2000/svg" width="12" height="12" fill="currentColor" class="bi bi-star-fill text-info pinstar " viewBox="0 0 16 16">
+      </span><svg style="position:absolute;right:-0.5em;top:-0.5em;visibility:hidden" xmlns="http://www.w3.org/2000/svg" width="12" height="12" fill="currentColor" class="bi bi-star-fill text-info pinstar " viewBox="0 0 16 16">
       <path d="M3.612 15.443c-.386.198-.824-.149-.746-.592l.83-4.73L.173 6.765c-.329-.314-.158-.888.283-.95l4.898-.696L7.538.792c.197-.39.73-.39.927 0l2.184 4.327 4.898.696c.441.062.612.636.282.95l-3.522 3.356.83 4.73c.078.443-.36.79-.746.592L8 13.187l-4.389 2.256z"/>
       </svg><svg style="position:absolute;right:-0.5em;top:0.3em;display:none" xmlns="http://www.w3.org/2000/svg" width="12" height="12" fill="currentColor" class="bi bi-pin-angle-fill text-danger pinicon" viewBox="0 0 16 16">
       <path d="M9.828.722a.5.5 0 0 1 .354.146l4.95 4.95a.5.5 0 0 1 0 .707c-.48.48-1.072.588-1.503.588-.177 0-.335-.018-.46-.039l-3.134 3.134a5.927 5.927 0 0 1 .16 1.013c.046.702-.032 1.687-.72 2.375a.5.5 0 0 1-.707 0l-2.829-2.828-3.182 3.182c-.195.195-1.219.902-1.414.707-.195-.195.512-1.22.707-1.414l3.182-3.182-2.828-2.829a.5.5 0 0 1 0-.707c.688-.688 1.673-.767 2.375-.72a5.922 5.922 0 0 1 1.013.16l3.134-3.133a2.772 2.772 0 0 1-.04-.461c0-.43.108-1.022.589-1.503a.5.5 0 0 1 .353-.146z"/>
@@ -736,12 +1539,114 @@ function nodeInserted(node) {
     const cardDropdown = newNode.querySelector(".dropdown");
     const hideTextAction = newNode.querySelector(".hide-text");
     const hideTextLabel = hideTextAction.querySelector(".hide-text-label");
+
+    const copyCardValue = async (value, showCardCopied = true) => {
+      try {
+        await copyTextToClipboard(value);
+        copyFeedback.textContent = "Copied to clipboard";
+        copyFeedback.classList.add("show");
+        copyFeedback.classList.remove("copy-failed");
+        menuButton.classList.add("is-copied");
+        menuButton.setAttribute("aria-label", "Copied to clipboard");
+        if (showCardCopied) {
+          cardContent.classList.add("is-copied");
+        }
+        return true;
+      } catch (error) {
+        console.error("Unable to copy saved text", error);
+        copyFeedback.textContent = "Copy failed";
+        copyFeedback.classList.add("copy-failed");
+        menuButton.classList.remove("is-copied");
+        menuButton.setAttribute("aria-label", "More options");
+        copyFeedback.classList.add("show");
+        if (showCardCopied) {
+          cardContent.classList.remove("is-copied");
+        }
+        return false;
+      }
+    };
+
+    cardText.querySelectorAll(".card-link").forEach((link) => {
+      let longPressTimer;
+      let longPressCopied = false;
+
+      const copyLink = async () => {
+        const copied = await copyCardValue(link.dataset.copyUrl, false);
+        link.classList.toggle("is-copied", copied);
+        window.clearTimeout(copyFeedbackTimeout);
+        copyFeedbackTimeout = window.setTimeout(
+          () => {
+            copyFeedback.classList.remove("show", "copy-failed");
+            copyFeedback.textContent = "";
+            menuButton.classList.remove("is-copied");
+            menuButton.setAttribute("aria-label", "More options");
+            link.classList.remove("is-copied");
+          },
+          2000
+        );
+      };
+
+      link.addEventListener("click", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (longPressCopied) {
+          longPressCopied = false;
+          return;
+        }
+        copyLink();
+      });
+
+      link.addEventListener("keydown", (event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          event.stopPropagation();
+          copyLink();
+        }
+      });
+
+      link.addEventListener("selectstart", (event) => {
+        event.preventDefault();
+      });
+
+      link.addEventListener("pointerdown", (event) => {
+        if (event.pointerType !== "touch" && event.pointerType !== "pen") {
+          return;
+        }
+        longPressCopied = false;
+        window.clearTimeout(longPressTimer);
+        longPressTimer = window.setTimeout(() => {
+          longPressCopied = true;
+          copyLink();
+          if (navigator.vibrate) {
+            navigator.vibrate(20);
+          }
+        }, 550);
+      });
+
+      ["pointerup", "pointercancel", "pointerleave"].forEach((eventName) => {
+        link.addEventListener(eventName, () => {
+          window.clearTimeout(longPressTimer);
+        });
+      });
+
+      link.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        if (longPressCopied) {
+          return;
+        }
+        longPressCopied = true;
+        copyLink();
+      });
+    });
+
     hideTextLabel.textContent =
       newNode.dataset.hidden === "true" ? "Unhide" : "Hide";
     hideTextAction.addEventListener("click", async (event) => {
       event.preventDefault();
       const shouldHide = newNode.dataset.hidden !== "true";
       loader.style.display = "inline-block";
+      beginSyncRequest();
 
       try {
         const response = await fetch("hidden", {
@@ -757,10 +1662,15 @@ function nodeInserted(node) {
         }
 
         const data = await response.json();
+        if (!data || typeof data.hidden !== "boolean") {
+          throw new Error("Unable to update hidden text");
+        }
         newNode.dataset.hidden = String(data.hidden);
         hideTextLabel.textContent = data.hidden ? "Unhide" : "Hide";
         getText(false, false, isShowingHiddenTexts ? "!" : "nothere");
+        finishSyncRequest(true);
       } catch (error) {
+        finishSyncRequest(false);
         console.error("Unable to update hidden text", error);
         const errorItem = document.createElement("li");
         errorItem.classList.add("error");
@@ -768,17 +1678,19 @@ function nodeInserted(node) {
         list.appendChild(errorItem);
       } finally {
         loader.style.display = "none";
+        setLoaderForPendingMutations();
       }
     });
     cardDropdown.addEventListener("shown.bs.dropdown", () => {
-      newNode.classList.add("card-menu-open");
-      document.body.classList.add("card-menu-open");
+      if (newNode.isConnected) {
+        newNode.classList.add("card-menu-open");
+      }
+      syncCardMenuOpenState();
+      requestAnimationFrame(syncCardMenuOpenState);
     });
     cardDropdown.addEventListener("hidden.bs.dropdown", () => {
-      newNode.classList.remove("card-menu-open");
-      if (!list.querySelector(".dropdown-menu.show")) {
-        document.body.classList.remove("card-menu-open");
-      }
+      syncCardMenuOpenState();
+      requestAnimationFrame(syncCardMenuOpenState);
     });
     let copyFeedbackTimeout;
     newNode.querySelector(".card-content").addEventListener("click", async (event) => {
@@ -908,6 +1820,7 @@ function nodeInserted(node) {
           closeButton.disabled = true;
           saveButton.textContent = "Saving...";
 
+          beginSyncRequest();
           try {
             const response = await fetch("edit", {
               method: "POST",
@@ -926,6 +1839,9 @@ function nodeInserted(node) {
             }
 
             const data = await response.json();
+            if (!data || typeof data.text !== "string") {
+              throw new Error("Unable to save edited text");
+            }
             let nextSibling = newNode.nextElementSibling;
             while (nextSibling && nextSibling.classList.contains("error")) {
               nextSibling.remove();
@@ -933,7 +1849,9 @@ function nodeInserted(node) {
             }
             updateEditedCard(newNode, data.text);
             dialog.close();
+            finishSyncRequest(true);
           } catch (error) {
+            finishSyncRequest(false);
             isSaving = false;
             saveButton.disabled = false;
             closeButton.disabled = false;
@@ -1012,6 +1930,7 @@ function nodeInserted(node) {
         newNode.parentNode.insertBefore(loaderContain, newNode.nextSibling);
 
         isSaving = true;
+        beginSyncRequest();
 
         fetch("edit", {
           method: "POST",
@@ -1035,6 +1954,9 @@ function nodeInserted(node) {
             return res.json();
           })
           .then((data) => {
+            if (!data || typeof data.text !== "string") {
+              throw new Error("Unable to save edited text");
+            }
             if (newNode.nextElementSibling.classList.contains("error")) {
               let nextSibling = newNode.nextElementSibling;
 
@@ -1047,8 +1969,10 @@ function nodeInserted(node) {
             newNode.classList.remove("editz");
             newNode.classList.remove("edit1");
             updateEditedCard(newNode, data.text);
+            finishSyncRequest(true);
           })
           .catch((err) => {
+            finishSyncRequest(false);
             if (err.message == "Please enter text") {
               inp1.classList.add("is-invalid");
               inp1.setAttribute("placeholder", err.message);
@@ -1076,7 +2000,20 @@ function nodeInserted(node) {
 
     pintop.addEventListener("click", function (e) {
       e.preventDefault();
-      loader.style.display = "inline-block";
+      if (newNode.dataset.pinSyncing === "true") {
+        return;
+      }
+
+      const previousPinState = newNode.dataset.pin === "true";
+      const nextPinState = !previousPinState;
+      const previousPositions = captureListCardPositions();
+      newNode.dataset.pinSyncing = "true";
+      pintop.classList.add("disabled");
+      pintop.setAttribute("aria-disabled", "true");
+      updateCardPinState(newNode, nextPinState);
+      moveEditedCardToFront(newNode, previousPositions);
+      beginSyncRequest();
+
       fetch("pintop", {
         method: "POST",
         headers: {
@@ -1084,102 +2021,109 @@ function nodeInserted(node) {
         },
         body: JSON.stringify({ id: newNode.dataset.id }),
       })
-        .then((res) => res.json())
-        .then((data) => {
-          if (data.pin == true) {
-            newNode.classList.add("bg-warning");
-            newNode.querySelector(".date1").classList.remove("text-muted");
-
-            let nodeText = newNode.querySelector(".pintop");
-            let mainText = nodeText.innerHTML.replace("Pin to Top", "UnPin");
-            nodeText.innerHTML = mainText;
-
-            getText();
-          } else {
-            newNode.classList.remove("bg-warning");
-            newNode.querySelector(".date1").classList.add("text-muted");
-            let nodeText = newNode.querySelector(".pintop");
-            let mainText = nodeText.innerHTML.replace("UnPin", "Pin to Top");
-            nodeText.innerHTML = mainText;
-            getText();
+        .then(async (res) => {
+          const data = await res.json();
+          if (!res.ok || !data || data.msg || typeof data.pin !== "boolean") {
+            throw new Error(data.msg || "Unable to update pin status");
           }
-          loader.style.display = "none";
+          return data;
         })
-        .catch((err) => {
-          let li = document.createElement("li");
-          li.style.cursor = "pointer";
-          li.innerHTML = `Something went wrong!<span class="ps-1 text-decoration-underline" style="font-size:0.9em;align-self:center">Reload<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" class="ms-1 bi bi-arrow-counterclockwise" viewBox="0 0 16 16">
-          <path fill-rule="evenodd" d="M8 3a5 5 0 1 1-4.546 2.914.5.5 0 0 0-.908-.417A6 6 0 1 0 8 2v1z"/>
-          <path d="M8 4.466V.534a.25.25 0 0 0-.41-.192L5.23 2.308a.25.25 0 0 0 0 .384l2.36 1.966A.25.25 0 0 0 8 4.466z"/>
-          </svg></span>`;
-          li.classList.add("error");
-          list.appendChild(li);
-          let firstChild = list.firstChild;
-          list.insertBefore(li, firstChild);
-          loader.style.display = "none";
+        .then((data) => {
+          if (
+            newNode.isConnected &&
+            (newNode.dataset.pin === "true") !== data.pin
+          ) {
+            const currentPositions = captureListCardPositions();
+            updateCardPinState(newNode, data.pin);
+            moveEditedCardToFront(newNode, currentPositions);
+          }
+          finishSyncRequest(true);
+        })
+        .catch((error) => {
+          finishSyncRequest(false);
+          console.error("Unable to update pin status", error);
+          if (newNode.isConnected) {
+            const currentPositions = captureListCardPositions();
+            updateCardPinState(newNode, previousPinState);
+            moveEditedCardToFront(newNode, currentPositions);
+          }
+          const errorItem = document.createElement("li");
+          errorItem.classList.add("error");
+          errorItem.textContent = "Could not update pin status. Please try again.";
+          list.insertBefore(errorItem, list.firstChild);
+        })
+        .finally(() => {
+          delete newNode.dataset.pinSyncing;
+          pintop.classList.remove("disabled");
+          pintop.removeAttribute("aria-disabled");
         });
-
     });
 
     newNode.querySelector(".delete").addEventListener("click", function (ef) {
       ef.preventDefault();
       deleteOne(newNode.dataset.id);
     });
-    newNode
-      .querySelector(".important")
-      .addEventListener("click", function (eg) {
-        eg.preventDefault();
-        const scrollTop = list.scrollTop;
-        loader.style.display = "inline-block";
-        fetch("important", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({ id: newNode.dataset.id }),
+    const importantAction = newNode.querySelector(".important");
+    importantAction.addEventListener("click", (event) => {
+      event.preventDefault();
+      if (newNode.dataset.importantSyncing === "true") {
+        return;
+      }
+
+      const previousImportantState = newNode.dataset.important === "true";
+      const nextImportantState = !previousImportantState;
+      newNode.dataset.importantSyncing = "true";
+      importantAction.classList.add("disabled");
+      importantAction.setAttribute("aria-disabled", "true");
+      updateCardImportantState(newNode, nextImportantState);
+      beginSyncRequest();
+
+      fetch("important", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ id: newNode.dataset.id }),
+      })
+        .then(async (response) => {
+          const data = await response.json();
+          if (
+            !response.ok ||
+            !data ||
+            data.msg ||
+            typeof data.important !== "boolean"
+          ) {
+            throw new Error(data?.msg || "Unable to update importance");
+          }
+          return data;
         })
-          .then((res) => res.json())
-          .then((data) => {
-            if (data.important) {
-              newNode.classList.add("bg-primary", "text-white", "hover");
-              newNode.dataset.important = "true";
-              let nodeText = this;
-
-              let mainText = nodeText.innerHTML.replace(
-                "Mark Important",
-                "Mark UnImportant"
-              );
-              nodeText.innerHTML = mainText;
-              newNode.querySelector(".pinstar").style.display = "block";
-            } else {
-              newNode.classList.remove("bg-dark", "text-white", "hover");
-              newNode.dataset.important = "false";
-              let nodeText = this;
-
-              let mainText = nodeText.innerHTML.replace(
-                "Mark UnImportant",
-                "Mark Important"
-              );
-              nodeText.innerHTML = mainText;
-              newNode.querySelector(".pinstar").style.display = "none";
-            }
-            loader.style.display = "none";
-            getText(false, false, "nothere", [], scrollTop);
-          })
-          .catch((err) => {
-            let li = document.createElement("li");
-            li.style.cursor = "pointer";
-            li.innerHTML = `Something went wrong!<span class="ps-1 text-decoration-underline" style="font-size:0.9em;align-self:center">Reload<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" class="ms-1 bi bi-arrow-counterclockwise" viewBox="0 0 16 16">
-            <path fill-rule="evenodd" d="M8 3a5 5 0 1 1-4.546 2.914.5.5 0 0 0-.908-.417A6 6 0 1 0 8 2v1z"/>
-            <path d="M8 4.466V.534a.25.25 0 0 0-.41-.192L5.23 2.308a.25.25 0 0 0 0 .384l2.36 1.966A.25.25 0 0 0 8 4.466z"/>
-            </svg></span>`;
-            li.classList.add("error");
-            list.appendChild(li);
-            let firstChild = list.firstChild;
-            list.insertBefore(li, firstChild);
-            loader.style.display = "none";
-          });
-      });
+        .then((data) => {
+          if (
+            newNode.isConnected &&
+            (newNode.dataset.important === "true") !== data.important
+          ) {
+            updateCardImportantState(newNode, data.important);
+          }
+          finishSyncRequest(true);
+        })
+        .catch((error) => {
+          finishSyncRequest(false);
+          console.error("Unable to update text importance", error);
+          if (newNode.isConnected) {
+            updateCardImportantState(newNode, previousImportantState);
+          }
+          const errorItem = document.createElement("li");
+          errorItem.classList.add("error");
+          errorItem.textContent =
+            "Could not update importance. Please try again.";
+          list.insertBefore(errorItem, list.firstChild);
+        })
+        .finally(() => {
+          delete newNode.dataset.importantSyncing;
+          importantAction.classList.remove("disabled");
+          importantAction.removeAttribute("aria-disabled");
+        });
+    });
 
     if (newNode.dataset.important == "true") {
       let nodeText = newNode.querySelector(".important");
@@ -1189,7 +2133,7 @@ function nodeInserted(node) {
       );
       nodeText.innerHTML = mainText;
 
-      newNode.querySelector(".pinstar").style.display = "block";
+      newNode.querySelector(".pinstar").style.visibility = "visible";
     } else {
       let nodeText = newNode.querySelector(".important");
       let mainText = nodeText.innerHTML.replace(
@@ -1198,7 +2142,7 @@ function nodeInserted(node) {
       );
 
       nodeText.innerHTML = mainText;
-      newNode.querySelector(".pinstar").style.display = "none";
+      newNode.querySelector(".pinstar").style.visibility = "hidden";
     }
 
     if (newNode.dataset.pin == "true") {
@@ -1337,6 +2281,27 @@ list.addEventListener("mouseout", (e) => {
 });
 
 getText();
+syncPendingMutations();
+window.addEventListener("storage", (event) => {
+  if (
+    !pendingMutationStorageKey ||
+    (event.key !== pendingMutationStorageKey && event.key !== null)
+  ) {
+    return;
+  }
+
+  const mutations = readPendingMutations();
+  updatePendingStatus(mutations);
+  if (mutations?.length) {
+    syncPendingMutations();
+  }
+});
+window.addEventListener("online", syncPendingMutations);
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") {
+    syncPendingMutations();
+  }
+});
 
 let commandList = document.querySelector(".command-list");
 let commandModal = document.querySelector("#exampleModal");
@@ -1442,15 +2407,40 @@ document.addEventListener("keydown", (event) => {
 confirmDeleteAll.addEventListener("click", (e) => {
   setDeleteConfirmMenuOpen(false);
   closeMenu();
-  list.innerHTML = " ";
-  loader.style.display = "inline-block";
-  let text = document.querySelector('textarea[name="text"]');
   e.preventDefault();
+  let text = document.querySelector('textarea[name="text"]');
+
+  if (pendingMutationStorageKey) {
+    try {
+      queueOptimisticDeleteAllVisible();
+    } catch (error) {
+      console.error("Unable to save pending text deletions", error);
+      setPendingSyncStatus(
+        "Texts were not deleted because the changes could not be saved on this device."
+      );
+      return;
+    }
+
+    list.innerHTML = "";
+    syncCardMenuOpenState();
+    list.classList.remove("empty-state");
+    isShowingHiddenTexts = false;
+    createOptimisticEmptyState();
+    setLoaderForPendingMutations();
+    text.value = "";
+    return;
+  }
+
+  list.innerHTML = " ";
+  syncCardMenuOpenState();
+  loader.style.display = "inline-block";
   fetch("deletetext")
     .then((res) => res.json())
     .then((data) => {
       loader.style.display = "none";
+      setLoaderForPendingMutations();
       list.innerHTML = " ";
+      syncCardMenuOpenState();
       getText();
       text.value = "";
       Empty();
@@ -1541,17 +2531,57 @@ form.addEventListener("submit", (e) => {
 
   if (text.value === "") {
     loader.style.display = "none";
+    setLoaderForPendingMutations();
     isInProgess = false;
     submit.classList.remove("disabled");
     return;
   }
-  loader.style.display = "inline-block";
   let value = text.value;
+  const trimmedValue = value.trim();
+  const optimisticValues = value.includes("+n")
+    ? value
+        .split("+n")
+        .filter((item) => item.trim() !== "")
+        .map((item) => item.trim())
+    : [value];
+  if (
+    pendingMutationStorageKey &&
+    trimmedValue &&
+    !trimmedValue.startsWith("!") &&
+    optimisticValues.length > 0
+  ) {
+    try {
+      queueOptimisticAdds(optimisticValues);
+    } catch (error) {
+      console.error("Unable to save pending text locally", error);
+      setPendingSyncStatus(
+        "The text was not added because it could not be saved on this device."
+      );
+      isInProgess = false;
+      submit.classList.remove("disabled");
+      return;
+    }
+
+    text.value = "";
+    text.style.overflow = "auto";
+    text.style.height = "auto";
+    setLoaderForPendingMutations();
+    isInProgess = false;
+    submit.classList.remove("disabled");
+    if (window.matchMedia("(max-width: 599px)").matches) {
+      submit.blur();
+    }
+    syncPendingMutations();
+    return;
+  }
+
+  loader.style.display = "inline-block";
   let data = {
     text: value,
   };
   if (text.value == "!commands") {
     loader.style.display = "none";
+    setLoaderForPendingMutations();
     let command = document.querySelector(".command");
     command.click();
     text.value = "";
@@ -1582,6 +2612,7 @@ form.addEventListener("submit", (e) => {
         submit.blur();
       }
       loader.style.display = "none";
+      setLoaderForPendingMutations();
       text.value = "";
       submit.classList.remove("disabled");
       if (data.success) {

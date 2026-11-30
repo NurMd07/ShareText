@@ -10,9 +10,17 @@ const textSchema = new Schema({
     pin: { type: Boolean, default: false },
     hidden: { type: Boolean, default: false },
     user: { type: Schema.Types.ObjectId, ref: 'User' },
+    clientMutationId: { type: String },
     restoredFrom: { type: Schema.Types.ObjectId, ref: 'Backup' }
 });
 
 textSchema.index({ restoredFrom: 1 }, { unique: true, sparse: true });
+textSchema.index(
+    { user: 1, clientMutationId: 1 },
+    {
+        unique: true,
+        partialFilterExpression: { clientMutationId: { $type: 'string' } }
+    }
+);
 
 export default mongoose.model('Text', textSchema);
