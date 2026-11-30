@@ -1169,9 +1169,8 @@ svg {
   text-decoration: underline;
   overflow-wrap: anywhere;
   word-break: break-word;
-  -webkit-user-select: none;
-  user-select: none;
-  -webkit-touch-callout: none;
+  -webkit-user-select: text;
+  user-select: text;
 }
 
 .maincontent1 > li.list-text .card-link:focus-visible {

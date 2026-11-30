@@ -1327,7 +1327,7 @@ function linkifyCardText(cardText) {
       link.className = "card-link";
       link.setAttribute("role", "link");
       link.setAttribute("tabindex", "0");
-      link.setAttribute("title", "Click or hold to copy link");
+      link.setAttribute("title", "Click to copy link; hold to select");
       link.textContent = url;
       link.dataset.copyUrl = url;
       fragment.appendChild(link);
@@ -1568,7 +1568,7 @@ function nodeInserted(node) {
 
     cardText.querySelectorAll(".card-link").forEach((link) => {
       let longPressTimer;
-      let longPressCopied = false;
+      let longPressSelected = false;
 
       const copyLink = async () => {
         const copied = await copyCardValue(link.dataset.copyUrl, false);
@@ -1589,8 +1589,8 @@ function nodeInserted(node) {
       link.addEventListener("click", (event) => {
         event.preventDefault();
         event.stopPropagation();
-        if (longPressCopied) {
-          longPressCopied = false;
+        if (longPressSelected) {
+          longPressSelected = false;
           return;
         }
         copyLink();
@@ -1604,39 +1604,25 @@ function nodeInserted(node) {
         }
       });
 
-      link.addEventListener("selectstart", (event) => {
-        event.preventDefault();
-      });
-
       link.addEventListener("pointerdown", (event) => {
+        longPressSelected = false;
+        window.clearTimeout(longPressTimer);
         if (event.pointerType !== "touch" && event.pointerType !== "pen") {
           return;
         }
-        longPressCopied = false;
-        window.clearTimeout(longPressTimer);
         longPressTimer = window.setTimeout(() => {
-          longPressCopied = true;
-          copyLink();
-          if (navigator.vibrate) {
-            navigator.vibrate(20);
-          }
+          longPressSelected = true;
         }, 550);
       });
 
-      ["pointerup", "pointercancel", "pointerleave"].forEach((eventName) => {
+      link.addEventListener("pointerup", () => {
+        window.clearTimeout(longPressTimer);
+      });
+
+      ["pointercancel", "pointerleave"].forEach((eventName) => {
         link.addEventListener(eventName, () => {
           window.clearTimeout(longPressTimer);
         });
-      });
-
-      link.addEventListener("contextmenu", (event) => {
-        event.preventDefault();
-        event.stopPropagation();
-        if (longPressCopied) {
-          return;
-        }
-        longPressCopied = true;
-        copyLink();
       });
     });
 
