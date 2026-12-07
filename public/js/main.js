@@ -95,7 +95,12 @@ function setLoaderForPendingMutations(mutations = readPendingMutations()) {
   const hasPendingNonAddMutation = mutations?.some(
     (mutation) => mutation.type !== "add" || mutation.deleteAfterAdd
   );
-  if (!hasPendingNonAddMutation) {
+  const hasPendingDelete = mutations?.some(
+    (mutation) =>
+      mutation.type === "delete" ||
+      mutation.deleteAfterAdd
+  );
+  if (!hasPendingNonAddMutation || hasPendingDelete) {
     mutationLoader.remove();
     scheduleListLayout();
     return;
@@ -477,6 +482,7 @@ function queueOptimisticDelete(card) {
 }
 
 function queueOptimisticDeletes(cards) {
+  const scrollTop = list.scrollTop;
   const mutations = readPendingMutations();
   if (!mutations) {
     throw new Error("Unable to load pending text changes");
@@ -512,9 +518,6 @@ function queueOptimisticDeletes(cards) {
       : null;
     dropdown?.hide();
   });
-  if (!mutationLoader.isConnected && cards[0]?.parentElement === list) {
-    list.insertBefore(mutationLoader, cards[0]);
-  }
   cards.forEach((card) => {
     card.classList.remove("card-menu-open");
     card.remove();
@@ -522,6 +525,7 @@ function queueOptimisticDeletes(cards) {
   syncCardMenuOpenState();
   createOptimisticEmptyState();
   updatePendingStatus(mutations);
+  scheduleListLayout(scrollTop);
   syncPendingMutations();
 }
 
@@ -966,14 +970,27 @@ function deleteOne(id) {
 }
 
 let listLayoutFrame = null;
+let listScrollTopToRestore = null;
 
-function scheduleListLayout() {
+function scheduleListLayout(scrollTopToRestore = null) {
+  if (scrollTopToRestore !== null) {
+    listScrollTopToRestore = scrollTopToRestore;
+  }
+
   if (listLayoutFrame !== null) {
     cancelAnimationFrame(listLayoutFrame);
   }
 
   listLayoutFrame = requestAnimationFrame(() => {
     listLayoutFrame = null;
+    const restoreListScrollPosition = () => {
+      if (listScrollTopToRestore === null) {
+        return;
+      }
+
+      list.scrollTop = listScrollTopToRestore;
+      listScrollTopToRestore = null;
+    };
     const items = Array.from(list.children).filter(
       (item) => item.nodeName === "LI"
     );
@@ -988,6 +1005,7 @@ function scheduleListLayout() {
 
     const listStyle = getComputedStyle(list);
     if (listStyle.display !== "grid") {
+      restoreListScrollPosition();
       return;
     }
 
@@ -1010,6 +1028,7 @@ function scheduleListLayout() {
       items.forEach((item, index) => {
         item.style.gridRowEnd = `span ${rowSpans[index]}`;
       });
+      restoreListScrollPosition();
       return;
     }
 
@@ -1033,6 +1052,7 @@ function scheduleListLayout() {
       item.style.gridRow = `${rowStart} / span ${rowSpan}`;
       nextRows[columnIndex] += rowSpan;
     });
+    restoreListScrollPosition();
   });
 }
 
@@ -1680,7 +1700,12 @@ function nodeInserted(node) {
     });
     let copyFeedbackTimeout;
     newNode.querySelector(".card-content").addEventListener("click", async (event) => {
-      if (event.target.closest(".before1")) {
+      if (
+        event.target instanceof Element &&
+        event.target.closest(
+          ".date1, .drop, .dropdown-menu, .pinstar, .pinicon, .hiddenicon, .restored-tag, .copy-feedback"
+        )
+      ) {
         return;
       }
 
