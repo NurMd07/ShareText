@@ -3,6 +3,36 @@ let loader = document.querySelector(".lds-facebook");
 let fill = document.querySelector(".fill");
 let empty = document.querySelector(".empty");
 let listScrollHideTimeout;
+let listScrollSaveTimeout;
+const listScrollStorageKey = document.body.dataset.userId
+  ? `sharetext:list-scroll:v1:${document.body.dataset.userId}`
+  : null;
+
+function getSavedListScrollPosition() {
+  if (!listScrollStorageKey) {
+    return null;
+  }
+
+  const savedPosition = sessionStorage.getItem(listScrollStorageKey);
+  if (savedPosition === null) {
+    return null;
+  }
+
+  const scrollTop = Number(savedPosition);
+  return Number.isFinite(scrollTop) && scrollTop >= 0 ? scrollTop : null;
+}
+
+const initialSavedListScrollPosition = getSavedListScrollPosition();
+if (initialSavedListScrollPosition > 0) {
+  document.body.classList.add("scroll-restoring");
+}
+
+function saveListScrollPosition() {
+  clearTimeout(listScrollSaveTimeout);
+  if (listScrollStorageKey) {
+    sessionStorage.setItem(listScrollStorageKey, String(list.scrollTop));
+  }
+}
 const pendingMutationStorageKey = document.body.dataset.userId
   ? `sharetext:pending:v1:${document.body.dataset.userId}`
   : null;
@@ -511,6 +541,7 @@ function queueOptimisticDeletes(cards) {
   });
 
   writePendingMutations(mutations);
+  document.body.classList.add("list-updating");
   cards.forEach((card) => {
     const dropdownToggle = card.querySelector('[data-bs-toggle="dropdown"]');
     const dropdown = dropdownToggle
@@ -548,9 +579,13 @@ list.addEventListener(
     listScrollHideTimeout = setTimeout(() => {
       list.classList.remove("is-scrolling");
     }, 700);
+    clearTimeout(listScrollSaveTimeout);
+    listScrollSaveTimeout = setTimeout(saveListScrollPosition, 200);
   },
   { passive: true }
 );
+
+window.addEventListener("pagehide", saveListScrollPosition);
 
 let isDarkLocal = localStorage.getItem("darkmode");
 
@@ -673,6 +708,7 @@ function restoreListScrollPosition(scrollTop) {
   requestAnimationFrame(() => {
     requestAnimationFrame(() => {
       list.scrollTop = scrollTop;
+      document.body.classList.remove("scroll-restoring");
     });
   });
 }
@@ -711,6 +747,7 @@ async function getText(
       }
       loader.style.display = "none";
       if (data.msg) {
+        document.body.classList.remove("scroll-restoring");
         list.classList.remove("empty-state");
         let li = document.createElement("li");
         li.style.cursor = "pointer";
@@ -725,6 +762,7 @@ async function getText(
       }
 
       if (isError) {
+        document.body.classList.remove("scroll-restoring");
         list.classList.remove("empty-state");
         let li = document.createElement("li");
         li.style.cursor = "pointer";
@@ -893,6 +931,7 @@ async function getText(
       if (requestGeneration !== getTextRequestGeneration) {
         return;
       }
+      document.body.classList.remove("scroll-restoring");
       let li = document.createElement("li");
       li.style.cursor = "pointer";
       li.innerHTML = `Something went wrong!<span class="ps-1 text-decoration-underline" style="font-size:0.9em;align-self:center">Reload<svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" fill="currentColor" class="ms-1 bi bi-arrow-counterclockwise" viewBox="0 0 16 16">
@@ -972,7 +1011,7 @@ function deleteOne(id) {
 let listLayoutFrame = null;
 let listScrollTopToRestore = null;
 
-function scheduleListLayout(scrollTopToRestore = null) {
+function scheduleListLayout(scrollTopToRestore = list.scrollTop) {
   if (scrollTopToRestore !== null) {
     listScrollTopToRestore = scrollTopToRestore;
   }
@@ -984,12 +1023,12 @@ function scheduleListLayout(scrollTopToRestore = null) {
   listLayoutFrame = requestAnimationFrame(() => {
     listLayoutFrame = null;
     const restoreListScrollPosition = () => {
-      if (listScrollTopToRestore === null) {
-        return;
+      if (listScrollTopToRestore !== null) {
+        list.scrollTop = listScrollTopToRestore;
+        listScrollTopToRestore = null;
       }
 
-      list.scrollTop = listScrollTopToRestore;
-      listScrollTopToRestore = null;
+      document.body.classList.remove("list-updating");
     };
     const items = Array.from(list.children).filter(
       (item) => item.nodeName === "LI"
@@ -1174,6 +1213,7 @@ function updateCardPinState(card, isPinned) {
 }
 
 function updateCardImportantState(card, isImportant) {
+  document.body.classList.add("list-updating");
   card.dataset.important = String(isImportant);
   updateCardVisualState(card);
   card.querySelector(".pinstar").style.visibility = isImportant
@@ -1186,20 +1226,11 @@ function updateCardImportantState(card, isImportant) {
     isImportant ? "Mark UnImportant" : "Mark Important"
   );
 
-  const cardContent = card.querySelector(".card-content");
-  if (
-    typeof cardContent.animate === "function" &&
-    !window.matchMedia("(prefers-reduced-motion: reduce)").matches
-  ) {
-    cardContent.animate(
-      [
-        { transform: "scale(1)", filter: "brightness(1)" },
-        { transform: "scale(0.985)", filter: "brightness(1.12)", offset: 0.45 },
-        { transform: "scale(1)", filter: "brightness(1)" },
-      ],
-      { duration: 360, easing: "cubic-bezier(0.2, 0.8, 0.2, 1)" }
-    );
-  }
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      document.body.classList.remove("list-updating");
+    });
+  });
 }
 
 function updateEditedCard(card, text) {
@@ -2291,7 +2322,13 @@ list.addEventListener("mouseout", (e) => {
   }
 });
 
-getText();
+getText(
+  false,
+  false,
+  "nothere",
+  [],
+  initialSavedListScrollPosition ?? list.scrollTop
+);
 syncPendingMutations();
 window.addEventListener("storage", (event) => {
   if (
@@ -2310,7 +2347,14 @@ window.addEventListener("storage", (event) => {
 window.addEventListener("online", syncPendingMutations);
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
+    const savedScrollTop = getSavedListScrollPosition();
+    if (savedScrollTop !== null) {
+      document.body.classList.add("scroll-restoring");
+      restoreListScrollPosition(savedScrollTop);
+    }
     syncPendingMutations();
+  } else {
+    saveListScrollPosition();
   }
 });
 

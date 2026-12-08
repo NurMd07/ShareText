@@ -157,6 +157,24 @@ body.modal-open::before {
   pointer-events: auto;
 }
 
+body.scroll-restoring::before,
+body.list-updating::before {
+  opacity: 1;
+  visibility: visible;
+  background-color: rgba(20, 20, 20, 0.24);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+body.scroll-restoring .maincontent1,
+body.list-updating .maincontent1 {
+  visibility: hidden;
+}
+
+body.list-updating .maincontent1 .card-content {
+  transition: none !important;
+}
+
 body.options-menu-open #popup-btn {
   position: relative;
   z-index: 106;
@@ -1167,6 +1185,7 @@ svg {
   cursor: copy;
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.95em;
+  font-weight: 700;
   text-decoration: underline;
   overflow-wrap: anywhere;
   word-break: break-word;
