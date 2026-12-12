@@ -1180,6 +1180,10 @@ svg {
   cursor: pointer;
 }
 
+.maincontent1 > li.list-text[data-important="true"] .card-text {
+  font-weight: 700;
+}
+
 .maincontent1 > li.list-text .card-link {
   color: var(--card-copy-link-color);
   cursor: copy;
@@ -1203,6 +1207,12 @@ svg {
   border-radius: 0.2rem;
   background-color: var(--card-copy-success-bg);
   color: var(--card-copy-success-text);
+}
+
+@media screen and (max-width: 599px) {
+  .maincontent1 > li.list-text .card-link {
+    font-size: 0.8em;
+  }
 }
 
 .maincontent1 > li.list-text .card-text:focus-visible {
